@@ -1,0 +1,8 @@
+# Local environments, dataset, and generated training files
+.venv/
+.ipynb_checkpoints/
+__pycache__/
+dataset/
+models/
+outputs/
+
