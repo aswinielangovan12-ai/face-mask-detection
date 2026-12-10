@@ -2,7 +2,9 @@
 
 import io
 import math
+from pathlib import Path
 
+import cv2
 import numpy as np
 import streamlit as st
 import tensorflow as tf
@@ -11,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from mask_images import (
     MODEL_PATH,
     PROJECT_NAME,
+    UNCERTAIN_BELOW,
     decode_rgb,
     resize_image,
     score_to_prediction,
@@ -18,6 +21,8 @@ from mask_images import (
 
 MASK_COLOR = (34, 139, 34)  # green
 NO_MASK_COLOR = (200, 40, 40)  # red
+UNCERTAIN_COLOR = (215, 140, 0)  # amber
+FACE_MARGIN = 0.25  # extra space around the detected face, as a share of its size
 
 st.set_page_config(page_title=PROJECT_NAME, page_icon="😷", layout="centered")
 
@@ -26,10 +31,11 @@ with st.sidebar:
     st.header("How it works")
     st.markdown(
         "1. Upload a JPG or PNG photo of **one face**.\n"
-        "2. The photo is converted to RGB and resized exactly like in training.\n"
-        "3. The CNN returns a *With Mask* score between 0 and 1.\n"
+        "2. The face is found and cropped, like the close-up faces used in training.\n"
+        "3. The crop is resized and the CNN returns a *With Mask* score between 0 and 1.\n"
         "4. The predicted class and its confidence are shown."
     )
+    crop_enabled = st.toggle("Crop the face automatically", value=True)
     st.header("Tips for good results")
     st.markdown(
         "- Face should be clear and front-facing\n"
@@ -47,6 +53,42 @@ def load_classifier(model_path, model_revision):
     """Reuse the model until the saved file changes."""
     # Prediction only needs the model architecture and learned weights.
     return tf.keras.models.load_model(model_path, compile=False)
+
+
+@st.cache_resource
+def load_face_detector():
+    """OpenCV's frontal-face detector, or None when its file is missing."""
+    path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    detector = cv2.CascadeClassifier(str(path))
+    return None if detector.empty() else detector
+
+
+def find_face(picture, detector):
+    """Return a square box (left, top, right, bottom) around the largest face, or None."""
+    gray = cv2.cvtColor(np.asarray(picture), cv2.COLOR_RGB2GRAY)
+    smallest = max(40, min(picture.size) // 10)
+    faces = detector.detectMultiScale(
+        gray, scaleFactor=1.1, minNeighbors=5, minSize=(smallest, smallest)
+    )
+    if len(faces) == 0:
+        return None
+
+    x, y, w, h = max(faces, key=lambda face: face[2] * face[3])
+    # Make the box square and add a margin so the chin and forehead stay in view.
+    side = max(w, h) * (1 + 2 * FACE_MARGIN)
+    center_x, center_y = x + w / 2, y + h / 2
+    left = max(0, round(center_x - side / 2))
+    top = max(0, round(center_y - side / 2))
+    right = min(picture.width, round(center_x + side / 2))
+    bottom = min(picture.height, round(center_y + side / 2))
+    return left, top, right, bottom
+
+
+def predict_mask_score(classifier, model_input):
+    """Average the scores of the image and its mirror image for a steadier result."""
+    batch = tf.stack([model_input, tf.image.flip_left_right(model_input)])
+    scores = classifier(batch, training=False).numpy()[:, 0]
+    return float(scores.mean())
 
 
 def is_mask_label(label):
@@ -70,12 +112,18 @@ def open_original(data):
     return picture.convert("RGB")
 
 
-def annotate_prediction(picture, label, confidence, wearing_mask):
+def annotate_prediction(picture, text, color, face_box=None):
     """Draw the result on the original photo without lowering its resolution."""
-    color = MASK_COLOR if wearing_mask else NO_MASK_COLOR
+    picture = picture.copy()
+    short_side = min(picture.size)
+
+    # Mark the face the model looked at.
+    if face_box is not None:
+        ImageDraw.Draw(picture).rectangle(
+            face_box, outline=color, width=max(3, round(short_side * 0.008))
+        )
 
     # Border and banner grow with the photo so they look the same at any size.
-    short_side = min(picture.size)
     border = max(4, round(short_side * 0.015))
     framed = ImageOps.expand(picture, border=border, fill=color)
 
@@ -84,7 +132,6 @@ def annotate_prediction(picture, label, confidence, wearing_mask):
     canvas.paste(framed, (0, 0))
     draw = ImageDraw.Draw(canvas)
 
-    text = f"{label}  •  {confidence:.1%}"
     font_size = round(banner_height * 0.55)
     font = load_font(font_size)
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
@@ -112,18 +159,42 @@ if not MODEL_PATH.is_file():
     st.info("Run the training notebook through step 9 to create models/face_mask_cnn.keras.")
     st.stop()
 
-uploaded_image = st.file_uploader("Face photo", type=["jpg", "jpeg", "png"])
+source = st.radio(
+    "Photo source", ["Upload a photo", "Take a photo with the camera"], horizontal=True
+)
+if source == "Upload a photo":
+    uploaded_image = st.file_uploader("Face photo", type=["jpg", "jpeg", "png"])
+else:
+    # The browser asks for camera permission the first time.
+    uploaded_image = st.camera_input("Look at the camera and take a photo")
+
 if uploaded_image is None:
     st.caption("Waiting for a photo…")
     st.stop()
 
-# Use the same RGB conversion and image size as the training notebook.
 try:
-    image = resize_image(decode_rgb(uploaded_image.getvalue()))
     original = open_original(uploaded_image.getvalue())
+    # Confirms TensorFlow can read the file the same way the notebook does.
+    decode_rgb(uploaded_image.getvalue())
 except (tf.errors.InvalidArgumentError, OSError):
     st.error("The image could not be read. Try another JPG or PNG file.")
     st.stop()
+
+# Crop the face so the model sees a close-up, like the training images.
+face_box = None
+if crop_enabled:
+    detector = load_face_detector()
+    if detector is None:
+        st.warning("The face detector could not be loaded, so the whole photo is used.")
+    else:
+        face_box = find_face(original, detector)
+        if face_box is None:
+            st.info("No face was detected, so the whole photo is used. "
+                    "Masks can hide the face from the detector. A close crop works best.")
+
+model_view = original.crop(face_box) if face_box else original
+# Same resize as the training notebook. Pixels stay on the 0–255 scale.
+model_input = resize_image(tf.convert_to_tensor(np.asarray(model_view)))
 
 try:
     # The file timestamp changes the cache key when a new model is saved.
@@ -132,11 +203,15 @@ except (OSError, ValueError, TypeError):
     st.error("The saved classifier could not be loaded. Rerun step 9 in the notebook.")
     st.stop()
 
+expected_shape = tuple(classifier.input_shape[1:])
+if expected_shape != tuple(model_input.shape):
+    st.error(f"The saved model expects {expected_shape} images, but mask_images.py prepares "
+             f"{tuple(model_input.shape)}. Retrain the model with the current notebook.")
+    st.stop()
+
 # ---------- Prediction ----------
 with st.spinner("Classifying the image…"):
-    # Convert one image into a batch of one. The model normalizes it internally.
-    batch = image[tf.newaxis, ...]
-    mask_score = float(classifier(batch, training=False).numpy()[0, 0])
+    mask_score = predict_mask_score(classifier, model_input)
 
 if not math.isfinite(mask_score) or not 0 <= mask_score <= 1:
     st.error("The classifier returned an invalid score. Save a newly trained model and retry.")
@@ -145,6 +220,13 @@ if not math.isfinite(mask_score) or not 0 <= mask_score <= 1:
 # The sigmoid returns the With Mask score. The helper selects its class.
 label, confidence = score_to_prediction(mask_score)
 wearing_mask = is_mask_label(label)
+uncertain = confidence < UNCERTAIN_BELOW
+
+if uncertain:
+    banner_color, banner_text = UNCERTAIN_COLOR, f"Not sure: {label}  |  {confidence:.1%}"
+else:
+    banner_color = MASK_COLOR if wearing_mask else NO_MASK_COLOR
+    banner_text = f"{label}  |  {confidence:.1%}"
 
 # ---------- Uploaded photo vs predicted photo ----------
 st.divider()
@@ -156,8 +238,9 @@ with left_col:
 
 with right_col:
     st.subheader("🧠 Predicted photo")
-    annotated = annotate_prediction(original, label, confidence, wearing_mask)
-    st.image(annotated, caption="Original photo with the model's prediction")
+    annotated = annotate_prediction(original, banner_text, banner_color, face_box)
+    caption = "Box shows the face the model checked" if face_box else "Whole photo was checked"
+    st.image(annotated, caption=caption)
     st.download_button(
         "Download predicted photo",
         data=to_png_bytes(annotated),
@@ -167,10 +250,13 @@ with right_col:
 
 # ---------- Result summary ----------
 st.divider()
-if wearing_mask:
-    st.success(f"✅ **{label}** — the person appears to be wearing a mask.")
+if uncertain:
+    st.warning(f"🤔 **Not sure, leaning {label}.** The confidence is below "
+               f"{UNCERTAIN_BELOW:.0%}. Try a clearer, closer, front-facing photo.")
+elif wearing_mask:
+    st.success(f"✅ **{label}**: the person appears to be wearing a mask.")
 else:
-    st.error(f"⚠️ **{label}** — the person does not appear to be wearing a mask.")
+    st.error(f"⚠️ **{label}**: the person does not appear to be wearing a mask.")
 
 metric_col, conf_col = st.columns([1, 2])
 with metric_col:
@@ -185,7 +271,8 @@ with st.expander("Score details"):
     st.progress(mask_score)
     st.write(f"Without Mask score: **{1 - mask_score:.3f}**")
     st.progress(1 - mask_score)
-    height, width = int(image.shape[0]), int(image.shape[1])
-    st.caption(f"Model input size: {width} × {height} pixels, RGB.")
-    cnn_view = Image.fromarray(np.clip(image.numpy(), 0, 255).astype(np.uint8))
-    st.image(cnn_view, caption="Resized image the CNN actually classified", width=192)
+    height, width = int(model_input.shape[0]), int(model_input.shape[1])
+    st.caption(f"Model input size: {width} × {height} pixels, RGB. "
+               "The score is the average of the image and its mirror image.")
+    cnn_view = Image.fromarray(np.clip(model_input.numpy(), 0, 255).astype(np.uint8))
+    st.image(cnn_view, caption="Image the CNN actually classified", width=192)
