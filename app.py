@@ -1,7 +1,8 @@
-"""Upload one face image and classify it with the trained CNN."""
+"""Check for a face mask live from the webcam, or from one photo, with the trained CNN."""
 
 import io
 import math
+import time
 from pathlib import Path
 
 import cv2
@@ -18,6 +19,7 @@ from mask_images import (
     resize_image,
     score_to_prediction,
 )
+from live_detect import SMOOTHING, draw_result, find_faces, mask_scores, open_camera
 
 MASK_COLOR = (34, 139, 34)  # green
 NO_MASK_COLOR = (200, 40, 40)  # red
@@ -30,7 +32,9 @@ st.set_page_config(page_title=PROJECT_NAME, page_icon="😷", layout="centered")
 with st.sidebar:
     st.header("How it works")
     st.markdown(
-        "1. Upload a JPG or PNG photo of **one face**.\n"
+        "**Live camera** checks every face in the webcam video continuously.\n\n"
+        "For a single photo:\n"
+        "1. Upload a JPG or PNG photo of **one face**, or take one with the camera.\n"
         "2. The face is found and cropped, like the close-up faces used in training.\n"
         "3. The crop is resized and the CNN returns a *With Mask* score between 0 and 1.\n"
         "4. The predicted class and its confidence are shown."
@@ -154,14 +158,102 @@ def to_png_bytes(picture):
     return buffer.getvalue()
 
 
+def run_live_camera():
+    """Show the webcam and label every face as With Mask or Without Mask in real time."""
+    st.write("Turn on the camera. Every face is checked continuously, without taking a photo.")
+    toggle_col, camera_col = st.columns([2, 1])
+    running = toggle_col.toggle("Start live camera")
+    camera_index = camera_col.number_input(
+        "Camera number", min_value=0, max_value=5, value=0, help="Try 1 if 0 does not work."
+    )
+    frame_slot = st.empty()
+    status_slot = st.empty()
+    if not running:
+        st.caption("The camera is off. Turn on the switch to start.")
+        return
+
+    try:
+        classifier = load_classifier(str(MODEL_PATH), MODEL_PATH.stat().st_mtime_ns)
+    except (OSError, ValueError, TypeError):
+        st.error("The saved classifier could not be loaded. Rerun the training notebook.")
+        return
+    expected = tuple(classifier.input_shape[1:])
+    prepared = tuple(resize_image(tf.zeros((10, 10, 3))).shape)
+    if expected != prepared:
+        st.error(f"The saved model expects {expected} images, but mask_images.py prepares "
+                 f"{prepared}. Retrain the model with the current notebook.")
+        return
+
+    detector = load_face_detector()
+    if detector is None:
+        st.error("OpenCV's face detector could not be loaded.")
+        return
+
+    camera = open_camera(int(camera_index))
+    if not camera.isOpened():
+        st.error(f"Camera {camera_index} could not be opened. Close other apps using it, "
+                 "or try another camera number.")
+        return
+
+    smoothed = None  # running score of the main face, to stop the label flickering
+    last_time = time.perf_counter()
+    try:
+        # Runs until the switch is turned off. Streamlit then stops this loop.
+        while True:
+            ok, frame = camera.read()
+            if not ok:
+                status_slot.error("Could not read from the camera.")
+                break
+            frame = cv2.flip(frame, 1)  # mirror view feels natural on a webcam
+
+            boxes = find_faces(frame, detector)
+            if boxes:
+                # Largest face first so smoothing follows the main person.
+                boxes.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+                scores = mask_scores(classifier, frame, boxes)
+                smoothed = scores[0] if smoothed is None else (
+                    SMOOTHING * smoothed + (1 - SMOOTHING) * scores[0]
+                )
+                scores[0] = smoothed
+                for box, score in zip(boxes, scores):
+                    draw_result(frame, box, score)
+
+                label, confidence = score_to_prediction(float(smoothed))
+                message = f"**{label}**: {confidence:.1%} confidence · {len(boxes)} face(s)"
+                if confidence < UNCERTAIN_BELOW:
+                    status_slot.warning(f"🤔 Not sure, leaning {message}")
+                elif is_mask_label(label):
+                    status_slot.success(f"✅ {message}")
+                else:
+                    status_slot.error(f"⚠️ {message}")
+            else:
+                smoothed = None
+                status_slot.info("No face found. Face the camera in good light.")
+
+            now = time.perf_counter()
+            fps = 1 / max(now - last_time, 1e-6)
+            last_time = now
+            cv2.putText(frame, f"{fps:.0f} FPS", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                        (255, 255, 255), 2, cv2.LINE_AA)
+            frame_slot.image(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), channels="RGB")
+    finally:
+        camera.release()
+
+
 # ---------- Checks and upload ----------
 if not MODEL_PATH.is_file():
     st.info("Run the training notebook through step 9 to create models/face_mask_cnn.keras.")
     st.stop()
 
 source = st.radio(
-    "Photo source", ["Upload a photo", "Take a photo with the camera"], horizontal=True
+    "Photo source",
+    ["Live camera", "Upload a photo", "Take a photo with the camera"],
+    horizontal=True,
 )
+if source == "Live camera":
+    run_live_camera()
+    st.stop()
+
 if source == "Upload a photo":
     uploaded_image = st.file_uploader("Face photo", type=["jpg", "jpeg", "png"])
 else:
