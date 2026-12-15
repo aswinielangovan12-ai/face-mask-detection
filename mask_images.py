@@ -3,16 +3,18 @@
 from pathlib import Path
 
 import tensorflow as tf
-import tensorflow as tf
 
 PROJECT_NAME = "Face Mask Detection"
 PROJECT_DIR = Path(__file__).resolve().parent
 MODEL_PATH = PROJECT_DIR / "models" / "face_mask_cnn.keras"
-IMAGE_SHAPE = (96, 96, 3)
+# 128 × 128 keeps more detail around the mouth and nose than 96 × 96.
+IMAGE_SHAPE = (128, 128, 3)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 # Positions are the numeric labels. Keep the folder and display orders aligned.
 CLASS_FOLDERS = ("without_mask", "with_mask")
 CLASS_LABELS = ("Without Mask", "With Mask")
+# Below this confidence the app warns that the prediction is uncertain.
+UNCERTAIN_BELOW = 0.75
 
 
 def decode_rgb(contents):
@@ -33,4 +35,3 @@ def score_to_prediction(mask_score):
     if mask_score > 0.5:
         return CLASS_LABELS[1], mask_score
     return CLASS_LABELS[0], 1.0 - mask_score
-
